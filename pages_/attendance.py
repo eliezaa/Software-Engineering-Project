@@ -72,13 +72,24 @@ def _result_lines(result: dict[str, Any]) -> str:
     kind = result.get("kind")
     if kind in {"present", "already"}:
         name = cards.escape(result.get("name", "Student"))
-        status = "Present" if kind == "present" else "Already Present"
+        raw_status = str(result.get("status", "present")).strip().lower()
+        if raw_status == "late":
+            status = "Late" if kind == "present" else "Already Marked Late"
+        else:
+            status = "Present" if kind == "present" else "Already Present"
+        confidence = result.get("confidence")
+        accuracy_markup = (
+            f'<div class="scan-result-note">Recognition accuracy: {int(confidence)}%</div>'
+            if confidence is not None
+            else ""
+        )
         return cards.html_block(
             f"""
             <div class="scan-result" role="status" aria-live="polite">
                 <div class="scan-result-line scan-result-name">{name}</div>
                 <div class="scan-result-line">{status}</div>
                 <div class="scan-result-line">{cards.escape(result.get("time", ""))}</div>
+                {accuracy_markup}
             </div>
             """
         )
@@ -106,10 +117,7 @@ def _recognize_capture(image_bytes: bytes) -> dict[str, Any]:
     known_faces = face_utils.load_known_faces(revision)
 
     try:
-        encoding = face_utils.compute_face_encoding(image_bytes)
-        match = face_utils.find_best_match(
-            encoding, known_faces, tolerance=face_utils.FACE_MATCH_TOLERANCE
-        )
+        match = face_utils.match_face(image_bytes, known_faces)
     except face_utils.FaceProcessingError as exc:
         title, note = _ERROR_COPY.get(
             exc.code, ("Not Recognized", "Please try again.")
@@ -142,8 +150,20 @@ def _recognize_capture(image_bytes: bytes) -> dict[str, Any]:
             ),
         }
 
+    if match.ambiguous:
+        return {
+            "kind": "ambiguous",
+            "title": "Close Match — Retry Scan",
+            "subtitle": f"{match.name} or {match.runner_up_name}",
+            "note": (
+                f"Recognition accuracy: {match.confidence}% — two students look similar. "
+                "Retry in even light."
+            ),
+            "confidence": match.confidence,
+        }
+
     try:
-        created, timestamp = db.mark_present(match.student_id)
+        created, timestamp, status = db.mark_attendance(match.student_id)
     except Exception:
         return {
             "kind": "error",
@@ -156,6 +176,8 @@ def _recognize_capture(image_bytes: bytes) -> dict[str, Any]:
         "kind": "present" if created else "already",
         "name": match.name,
         "time": db.format_time(timestamp),
+        "status": status,
+        "confidence": match.confidence,
     }
 
 
@@ -251,14 +273,17 @@ def render() -> None:
                             "subtitle": "Try again",
                         }
                         st.markdown(_result_lines(result), unsafe_allow_html=True)
-                        retry = result.get("kind") in {"error", "unknown"}
+                        retry = result.get("kind") in {"error", "unknown", "ambiguous"}
                         if st.button(
-                            "SCAN again" if retry else "Scan next",
+                            "Retry Scan" if retry else "Scan Next",
                             key="scan_again",
                             type="primary",
                             width="content",
                         ):
-                            _scan_again()
+                            if retry:
+                                _start_camera()
+                            else:
+                                _scan_again()
 
         if face_utils.recognition_backend() is None:
             st.markdown(
